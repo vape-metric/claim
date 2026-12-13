@@ -12,6 +12,11 @@ def get_model(model_name):
     if model_name not in SUPPORTED_MODEL:
         return None    
 
+    MODEL[model_name] = build_model(model_name)
+    return MODEL[model_name]
+
+# Fork: the model built without the process-wide cache, freed with its last holder.
+def build_model(model_name):
     if model_name == "depth_anything_v2":
         DEVICE = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
         model_configs = {
@@ -30,7 +35,6 @@ def get_model(model_name):
             "forward" : lambda x : model.infer_image(x, input_size=518),
             "inv_depth" : True
         }
-        MODEL[model_name] = result
         return result
 
 

@@ -18,7 +18,6 @@ base_path = os.path.dirname(os.path.abspath(__file__))
 torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
 
 CUDA_FLAGS = [
-    "-gencode", "arch=compute_70,code=sm_70",
     "-gencode", "arch=compute_75,code=sm_75",
     "-gencode", "arch=compute_80,code=sm_80",
     "-gencode", "arch=compute_86,code=sm_86",

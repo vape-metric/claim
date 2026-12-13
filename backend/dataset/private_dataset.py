@@ -9,6 +9,7 @@ import numpy as np
 from tqdm import tqdm
 from scipy.spatial.transform import Rotation as R
 from model import get_model, SUPPORTED_MODEL
+from utils.intensity_utils import equalize_intensity, lift_zero_intensity
 from typing import Optional, Union
 import random
 
@@ -31,7 +32,7 @@ class PrivateDataset(Dataset):
             K = np.array([
                 [K[0], 0, K[2]],
                 [0, K[1], K[3]],
-                [0, 0, K[2]],
+                [0, 0, 1],
             ])
         assert K.shape == (
             3, 3), f"The shape of K must be (3, 3)!, while the given shape is {K.shape}"
@@ -71,7 +72,8 @@ class PrivateDataset(Dataset):
         # undistortion
         h, w, _ = image.shape
         K = self.K
-        D = self.D
+        # OpenCV 5 takes the coefficients as an array, not the list the constructor keeps
+        D = np.asarray(self.D, dtype=np.float64)
         if np.any(D):
             if len(D) == 5:
                 mapx, mapy = cv2.initUndistortRectifyMap(
@@ -114,17 +116,12 @@ class PrivateDataset(Dataset):
 
         if intensity is not None:
             if self.intensity_equalization:
-                indices = [i for i in range(intensity.shape[0])]
-                indices.sort(key=lambda x: intensity[x])
-                bins = 256
-                for cnt, ori_index in enumerate(indices):
-                    value = int(cnt / len(indices) * bins) / bins
-                    intensity[ori_index] = value
+                intensity = equalize_intensity(intensity)
             else:
                 i_min = intensity.min()
                 i_max = intensity.max()
                 intensity = (intensity - i_min) / (i_max - i_min)
-            intensity[intensity == 0.0] = 1e-3
+            intensity = lift_zero_intensity(intensity)
 
         # load mono depth
         mono_depth = self.mono_depth_model["forward"](image)

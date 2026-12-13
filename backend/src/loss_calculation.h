@@ -5,6 +5,12 @@
 #include <torch/extension.h>
 #include <tuple>
 
+torch::Tensor LidarWinnerGenerationCUDA(const torch::Tensor &uvd,
+                                        const int point_nums,
+                                        const int image_batch,
+                                        const int image_height,
+                                        const int image_width);
+
 torch::Tensor LidarDepthGenerationCUDA(const torch::Tensor &uvd,
                                        const int point_nums,
                                        const int image_batch,

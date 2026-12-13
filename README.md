@@ -1,3 +1,5 @@
+> **Fork** of [Tompson11/claim](https://github.com/Tompson11/claim) for the VAPE baseline comparison: [FORK_CHANGES.md](FORK_CHANGES.md) lists every difference from the original code.
+
 <div align="center">
 <h1 style="border-bottom: none; margin-bottom: 0px ">CLAIM: Camera-LiDAR Alignment with Intensity and Monodepth</h1>
 

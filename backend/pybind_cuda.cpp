@@ -5,6 +5,7 @@
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("depth_sim_loss", &LossCalculationCUDA);
   m.def("depth_sim_loss2", &LossCalculationCUDA2);
+  m.def("generate_lidar_winner", &LidarWinnerGenerationCUDA);
   m.def("generate_lidar_depth", &LidarDepthGenerationCUDA);
   m.def("generate_lidar_intensity", &LidarIntensityGenerationCUDA);
   m.def("generate_histogram", &LidarAndImageIntensityHistogramGenerationCUDA);

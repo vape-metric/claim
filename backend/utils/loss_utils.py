@@ -214,9 +214,13 @@ def NID_loss(lidar_intensity, image_intensity, bin_nums = 16):
     hists = [torch.sum(hist, dim = 1) for hist in hists_tmp]
     P = torch.sum(hists[0], dim = -1, keepdim=True)
     hists = [hist / P for hist in hists]
-    entropys = [-torch.sum(hist * (hist + 1e-6).log(), dim = -1) for hist in hists]
+    # H = -sum p log p with 0 log 0 = 0: xlogy is exact where log(p + 1e-6) biased every occupied bin
+    entropys = [-torch.sum(torch.special.xlogy(hist, hist), dim = -1) for hist in hists]
     mult_info = entropys[0] + entropys[1] - entropys[2]
     loss = (entropys[2] - mult_info) / entropys[2]
+    # All pixels in one joint bin: H(X, Y) = 0 and NID is undefined; like an undefined patch
+    # correlation (loss 1), it scores as no shared information
+    loss = torch.where(entropys[2] == 0, torch.ones_like(loss), loss)
     return loss
 
 def NID_loss2(lidar_intensity, image_intensity, bin_nums = 16):    

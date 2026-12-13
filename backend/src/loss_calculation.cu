@@ -24,6 +24,23 @@ __inline__ __device__ const float get_voxel_value(const float *data,
   return data[u * h + v];
 }
 
+// Offset v * W + u of the pixel a projected point (u, v, depth) falls in, the pixel
+// (floor(u), floor(v)), or -1 when the point is nearer than 0.02 or outside the image.
+// floorf, not an int cast: a cast truncates toward zero and would draw points with u or
+// v in (-1, 0) in the first column or row.
+__inline__ __device__ long long pixel_offset(const float *uvd_cur, const int H,
+                                             const int W) {
+  if (uvd_cur[2] < 0.02)
+    return -1;
+  const float u = floorf(uvd_cur[0]);
+  if (!(u >= 0.0f && u < W))
+    return -1;
+  const float v = floorf(uvd_cur[1]);
+  if (!(v >= 0.0f && v < H))
+    return -1;
+  return (long long)v * W + (long long)u;
+}
+
 __global__ void depth_sim_loss_kernel(
     const float *depth_lidar, const float *depth_mono, const unsigned int B,
     const unsigned int H, const unsigned int W, const unsigned int box_p,
@@ -43,23 +60,28 @@ __global__ void depth_sim_loss_kernel(
   unsigned int v0 = patch_id_y * box_p + shift;
   unsigned int u1 = u0 + box_p;
   unsigned int v1 = v0 + box_p;
-  float uc = (u0 + u1) / 2.0;
-  float vc = (v0 + v1) / 2.0;
+  // The centre of the patch's pixel indices u0 .. u1 - 1, which the hits' indices are
+  // measured from: (u0 + u1) / 2 sat half a pixel right of (and below) it, so a patch and
+  // its mirror image could pass and fail the centroid test.
+  float uc = (u0 + u1 - 1) / 2.0;
+  float vc = (v0 + v1 - 1) / 2.0;
 
+  // The sums are accumulated in double: the one-pass form n * sum(x^2) - sum(x)^2 of the
+  // variances and the covariance cancels catastrophically in float.
   unsigned int cnt = 0;
-  float x = 0, y = 0;
-  float x2 = 0, y2 = 0;
-  float xy = 0;
-  float u_sum = 0, v_sum = 0;
+  double x = 0, y = 0;
+  double x2 = 0, y2 = 0;
+  double xy = 0;
+  double u_sum = 0, v_sum = 0;
   for (unsigned int u = u0; u < u1; ++u)
     for (unsigned int v = v0; v < v1; ++v) {
-      const float dx = src[v * W + u];
+      const double dx = src[v * W + u];
       if (dx > 0.0) {
         ++cnt;
         u_sum += (u - uc);
         v_sum += (v - vc);
 
-        const float dy = tgt[v * W + u];
+        const double dy = tgt[v * W + u];
 
         x += dx;
         y += dy;
@@ -77,14 +99,16 @@ __global__ void depth_sim_loss_kernel(
     // if (cnt < 5)
     out_loss[out_offset] = 0.0;
   else {
-    float coef = ((xy * cnt) - (x * y)) / sqrt(x2 * cnt - x * x) /
-                 sqrt(y2 * cnt - y * y);
-    
+    double coef = ((xy * cnt) - (x * y)) / sqrt(x2 * cnt - x * x) /
+                  sqrt(y2 * cnt - y * y);
+
+    // 0 marks a patch without a valid correlation, so a valid patch never writes 0:
+    // coef = 1 takes the 1e-4 the rounding guard coef > 1 takes.
     if (isnan(coef))
       out_loss[out_offset] = 1.0;
     else if (isinf(coef))
       out_loss[out_offset] = 1.0;
-    else if (coef > 1)
+    else if (coef >= 1)
       out_loss[out_offset] = 1e-4;
     else
       out_loss[out_offset] = 1.0 - coef;
@@ -163,37 +187,52 @@ __global__ void depth_sim_loss_kernel2(
     out_loss[out_offset] = 0.0;
 }
 
-__global__ void lidar_depth_kernel(const float *uvd, const int P, const int B,
-                                   const int H, const int W, float *out_depth, 
-                                   const bool inv_depth) {
+// Every pixel keeps the highest index of the points that fall in it: the point a loop
+// over the points in their order leaves in the pixel. Writing every point's value
+// straight into the image instead leaves whichever write lands last, which the GPU does
+// not order, so the image changed from call to call wherever points share a pixel.
+__global__ void lidar_winner_kernel(const float *uvd, const int P, const int B,
+                                    const int H, const int W, int *winner) {
   unsigned int batch_id = threadIdx.x;
   unsigned int point_id = blockIdx.x;
   unsigned long long uvd_offset = batch_id * 3 * P;
   unsigned long long p_offset = point_id * 3;
 
   const float *uvd_cur = uvd + uvd_offset + p_offset;
-
-  if (uvd_cur[2] < 0.02)
+  const long long pixel = pixel_offset(uvd_cur, H, W);
+  if (pixel < 0)
     return;
 
-  int u = uvd_cur[0];
-  if (u < 0 || u >= W)
+  unsigned long long out_offset = batch_id * H * W + pixel;
+  atomicMax(winner + out_offset, (int)point_id);
+}
+
+__global__ void lidar_depth_kernel(const float *uvd, const int *winner, const int P,
+                                   const int B, const int H, const int W,
+                                   float *out_depth, const bool inv_depth) {
+  unsigned int batch_id = threadIdx.x;
+  unsigned int point_id = blockIdx.x;
+  unsigned long long uvd_offset = batch_id * 3 * P;
+  unsigned long long p_offset = point_id * 3;
+
+  const float *uvd_cur = uvd + uvd_offset + p_offset;
+  const long long pixel = pixel_offset(uvd_cur, H, W);
+  if (pixel < 0)
     return;
 
-  int v = uvd_cur[1];
-  if (v < 0 || v >= H)
+  unsigned long long out_offset = batch_id * H * W + pixel;
+  if (winner[out_offset] != (int)point_id)
     return;
-
-  unsigned long long out_offset = batch_id * H * W + v * W + u;
   if(inv_depth)
     out_depth[out_offset] = 1.0 / uvd_cur[2];
   else
     out_depth[out_offset] = uvd_cur[2];
 }
 
-__global__ void lidar_intensity_kernel(const float *uvd, const float *intensity,
-                                       const int P, const int B, const int H,
-                                       const int W, float *out_intensity) {
+__global__ void lidar_intensity_kernel(const float *uvd, const int *winner,
+                                       const float *intensity, const int P,
+                                       const int B, const int H, const int W,
+                                       float *out_intensity) {
   unsigned int batch_id = threadIdx.x;
   unsigned int point_id = blockIdx.x;
   unsigned long long uvd_offset = batch_id * 3 * P;
@@ -203,18 +242,13 @@ __global__ void lidar_intensity_kernel(const float *uvd, const float *intensity,
   // printf("%d-%d-%f-%f-%f\n", int(batch_id), int(point_id), uvd_cur[0],
   // uvd_cur[1], uvd_cur[2]);
 
-  if (uvd_cur[2] < 0.02)
+  const long long pixel = pixel_offset(uvd_cur, H, W);
+  if (pixel < 0)
     return;
 
-  int u = uvd_cur[0];
-  if (u < 0 || u >= W)
+  unsigned long long out_offset = batch_id * H * W + pixel;
+  if (winner[out_offset] != (int)point_id)
     return;
-
-  int v = uvd_cur[1];
-  if (v < 0 || v >= H)
-    return;
-
-  unsigned long long out_offset = batch_id * H * W + v * W + u;
   out_intensity[out_offset] = intensity[point_id];
 
   // int radius = 1;
@@ -254,6 +288,25 @@ __global__ void intensity_hist_kernel(const float *lidar_intensity,
   }
 }
 
+torch::Tensor LidarWinnerGenerationCUDA(const torch::Tensor &uvd,
+                                        const int point_nums,
+                                        const int image_batch,
+                                        const int image_height,
+                                        const int image_width) {
+  const int N = point_nums;
+  const int B = image_batch;
+  const int H = image_height;
+  const int W = image_width;
+
+  auto int_opts = uvd.options().dtype(torch::kInt32);
+  torch::Tensor winner = torch::full({B, H, W}, -1, int_opts);
+
+  lidar_winner_kernel<<<N, B>>>(uvd.contiguous().data<float>(), N, B, H, W,
+                                winner.contiguous().data<int>());
+
+  return winner;
+}
+
 torch::Tensor LidarDepthGenerationCUDA(const torch::Tensor &uvd,
                                        const int point_nums,
                                        const int image_batch,
@@ -268,8 +321,10 @@ torch::Tensor LidarDepthGenerationCUDA(const torch::Tensor &uvd,
 
   auto float_opts = uvd.options().dtype(torch::kFloat32);
   torch::Tensor out_depth = torch::full({B, H, W}, 0.0, float_opts);
+  torch::Tensor winner = LidarWinnerGenerationCUDA(uvd, N, B, H, W);
 
-  lidar_depth_kernel<<<N, B>>>(uvd.contiguous().data<float>(), N, B, H, W,
+  lidar_depth_kernel<<<N, B>>>(uvd.contiguous().data<float>(),
+                               winner.contiguous().data<int>(), N, B, H, W,
                                out_depth.contiguous().data<float>(), inv_depth);
 
   return out_depth;
@@ -289,10 +344,12 @@ torch::Tensor LidarIntensityGenerationCUDA(const torch::Tensor &uvd,
 
   auto float_opts = uvd.options().dtype(torch::kFloat32);
   torch::Tensor out_intensity = torch::full({B, H, W}, 0.0, float_opts);
+  torch::Tensor winner = LidarWinnerGenerationCUDA(uvd, N, B, H, W);
 
   lidar_intensity_kernel<<<N, B>>>(
-      uvd.contiguous().data<float>(), intensity.contiguous().data<float>(), N,
-      B, H, W, out_intensity.contiguous().data<float>());
+      uvd.contiguous().data<float>(), winner.contiguous().data<int>(),
+      intensity.contiguous().data<float>(), N, B, H, W,
+      out_intensity.contiguous().data<float>());
 
   return out_intensity;
 }

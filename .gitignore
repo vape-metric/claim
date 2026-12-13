@@ -3,3 +3,11 @@ build
 __pycache__
 results
 *.so
+__pycache__/
+*.pyc
+build/
+*.log
+backend/lidar_image_align/_C*.so
+backend/*.egg-info/
+backend/model/Depth_Anything_V2/ckpt/
+example_dataset/*/results*/
